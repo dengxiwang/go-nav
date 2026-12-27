@@ -5,36 +5,28 @@ import {
 	createSiteAccessSession,
 } from "@/lib/server/auth";
 import { readNav } from "@/lib/server/store";
+import { createRequestLimit } from "@/lib/server/request-limit";
+import { BodyTooLargeError, readAuthBody } from "@/lib/server/limited-body";
 import { verifySiteAccessPassword } from "@/lib/server/site-access";
 
 const MAX_FAILURES = 10;
 const FAILURE_WINDOW_MS = 10 * 60 * 1000;
-const failures = new Map<string, { count: number; resetAt: number }>();
+const checkUnlock = createRequestLimit("unlock", MAX_FAILURES, FAILURE_WINDOW_MS);
 
 export async function POST(req: Request) {
-	const key = getRequestKey(req);
-	const retryAfter = getRetryAfter(key);
-	if (retryAfter > 0) {
-		return NextResponse.json(
-			{ error: "尝试次数过多，请稍后再试" },
-			{
-				status: 429,
-				headers: { "Retry-After": String(retryAfter) },
-			},
-		);
-	}
-
 	let password = "";
 	try {
-		const body = (await req.json()) as { password?: string };
+		const body = await readAuthBody(req);
 		password = typeof body.password === "string" ? body.password : "";
-	} catch {
+	} catch (error) {
+		if (error instanceof BodyTooLargeError) {
+			return NextResponse.json({ error: "请求内容过大" }, { status: 413 });
+		}
 		return NextResponse.json({ error: "请求格式不正确" }, { status: 400 });
 	}
 
 	const accessProtection = readNav().accessProtection;
 	if (accessProtection?.enabled !== true) {
-		failures.delete(key);
 		const response = NextResponse.json({ ok: true });
 		clearAccessCookie(response);
 		return response;
@@ -48,16 +40,23 @@ export async function POST(req: Request) {
 		);
 	}
 
-	if (
-		password.length === 0 ||
-		password.length > 128 ||
-		!verifySiteAccessPassword(password, passwordHash)
-	) {
-		recordFailure(key);
+	const result = await checkUnlock(req, () =>
+		password.length > 0 && password.length <= 128 &&
+		verifySiteAccessPassword(password, passwordHash),
+	).catch(() => null);
+	if (!result) {
+		return NextResponse.json({ error: "暂时无法验证，请稍后重试" }, { status: 503 });
+	}
+	if (result.retryAfter) {
+		return NextResponse.json(
+			{ error: "尝试次数过多，请稍后再试" },
+			{ status: 429, headers: { "Retry-After": String(result.retryAfter) } },
+		);
+	}
+	if (!result.allowed) {
 		return NextResponse.json({ error: "访问密码错误" }, { status: 401 });
 	}
 
-	failures.delete(key);
 	const response = NextResponse.json({ ok: true });
 	response.cookies.set(
 		SITE_ACCESS_COOKIE,
@@ -71,36 +70,6 @@ export async function POST(req: Request) {
 		},
 	);
 	return response;
-}
-
-function getRequestKey(req: Request): string {
-	const forwarded = req.headers.get("x-forwarded-for");
-	return (
-		forwarded?.split(",")[0]?.trim() ||
-		req.headers.get("x-real-ip")?.trim() ||
-		"unknown"
-	);
-}
-
-function getRetryAfter(key: string): number {
-	const entry = failures.get(key);
-	if (!entry) return 0;
-	if (entry.resetAt <= Date.now()) {
-		failures.delete(key);
-		return 0;
-	}
-	if (entry.count < MAX_FAILURES) return 0;
-	return Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000));
-}
-
-function recordFailure(key: string) {
-	const now = Date.now();
-	const entry = failures.get(key);
-	if (!entry || entry.resetAt <= now) {
-		failures.set(key, { count: 1, resetAt: now + FAILURE_WINDOW_MS });
-		return;
-	}
-	entry.count += 1;
 }
 
 function isSecureRequest(req: Request): boolean {

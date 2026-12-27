@@ -34,6 +34,16 @@ const nextConfig: NextConfig = {
 	// 动态后台入口在渲染外壳前跳转，避免先输出 dashboard 再流式重定向。
 	...(!isExport
 		? {
+				// 接口可能包含登录状态或后台配置，不允许浏览器和共享代理缓存。
+				headers: async () => [
+					{
+						source: "/api/:path*",
+						headers: [
+							{ key: "Cache-Control", value: "private, no-store" },
+							{ key: "X-Content-Type-Options", value: "nosniff" },
+						],
+					},
+				],
 				redirects: async () => [
 					{
 						source: "/admin/",

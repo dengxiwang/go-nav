@@ -89,7 +89,7 @@ export function createSession(username: string): string {
  * 校验 session token，失败返回 null。
  */
 export function verifySession(token?: string | null): { u: string; e: number } | null {
-	if (!token) return null;
+	if (!token || !adminPasswordConfigured()) return null;
 	const [payloadB64, mac] = token.split(".");
 	if (!payloadB64 || !mac) return null;
 	const expected = hmac(payloadB64);
@@ -176,15 +176,24 @@ export function verifySiteAccessSession(
 	}
 }
 
+const DEV_PASSWORD = "admin123";
+
+export function adminPasswordConfigured(): boolean {
+	const password = process.env.ADMIN_PASS?.trim();
+	return process.env.NODE_ENV !== "production" || (!!password && password !== DEV_PASSWORD);
+}
+
 /**
  * 校验登录用户名/密码（来自 .env）。
  */
 export function checkCredentials(username: string, password: string): boolean {
 	const U = process.env.ADMIN_USER || "admin";
-	const P = process.env.ADMIN_PASS || "admin123";
-	// 定长比较
-	const a = Buffer.from(`${username}:${password}`);
-	const b = Buffer.from(`${U}:${P}`);
+	if (!adminPasswordConfigured()) return false;
+	const P = process.env.ADMIN_PASS || DEV_PASSWORD;
+	if (typeof username !== "string" || typeof password !== "string") return false;
+	// 保留两个字段的边界，账号或密码中含有冒号时也需分别匹配。
+	const a = Buffer.from(JSON.stringify([username, password]));
+	const b = Buffer.from(JSON.stringify([U, P]));
 	if (a.length !== b.length) return false;
 	return crypto.timingSafeEqual(a, b);
 }

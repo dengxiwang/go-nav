@@ -213,6 +213,18 @@ export function writeJsonAtomic(file: string, value: unknown) {
 }
 
 export function parseStructuredContent<T>(content: string): T {
+	// 备份和同步以 JSON 为主，避免对大列表构造 YAML 语法树。
+	const first = content.trimStart()[0];
+	if (first === "{" || first === "[") {
+		let value: unknown;
+		try {
+			value = JSON.parse(content);
+		} catch {
+			// YAML 的流式语法也可以 { 或 [ 开头。
+			value = parseYaml(content);
+		}
+		return stripComments(value) as T;
+	}
 	return stripComments(parseYaml(content)) as T;
 }
 

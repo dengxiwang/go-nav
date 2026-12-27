@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { readLimitedBody } from "./limited-body";
 
 const MAX_REDIRECTS = 5;
 
@@ -111,6 +112,7 @@ export async function fetchPublicResource(
 		if (![301, 302, 303, 307, 308].includes(res.status)) return res;
 		const location = res.headers.get("location");
 		if (!location) return res;
+		await res.body?.cancel().catch(() => {});
 		try {
 			current = new URL(location, current);
 		} catch {
@@ -124,35 +126,11 @@ export async function readResponseBytes(
 	res: Response,
 	maxBytes: number,
 ): Promise<Buffer> {
-	const contentLength = Number.parseInt(res.headers.get("content-length") || "", 10);
-	if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-		throw new Error(`响应内容过大（最大 ${formatBytes(maxBytes)}）`);
-	}
-	if (!res.body) {
-		const bytes = Buffer.from(await res.arrayBuffer());
-		if (bytes.length > maxBytes) {
-			throw new Error(`响应内容过大（最大 ${formatBytes(maxBytes)}）`);
-		}
-		return bytes;
-	}
-	const reader = res.body.getReader();
-	const chunks: Buffer[] = [];
-	let total = 0;
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		total += value.byteLength;
-		if (total > maxBytes) {
-			try {
-				await reader.cancel();
-			} catch {
-				// ignore
-			}
-			throw new Error(`响应内容过大（最大 ${formatBytes(maxBytes)}）`);
-		}
-		chunks.push(Buffer.from(value));
-	}
-	return Buffer.concat(chunks, total);
+	return readLimitedBody(
+		res,
+		maxBytes,
+		() => new Error(`响应内容过大（最大 ${formatBytes(maxBytes)}）`),
+	);
 }
 
 function formatBytes(bytes: number): string {

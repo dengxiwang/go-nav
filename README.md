@@ -50,6 +50,8 @@ Go Nav 既可以作为带登录后台的 Node.js 应用运行，也可以打包�
 
 > `build:html` 和 `build:static` 都会生成纯静态文件，但两者的数据加载方式不同：HTML 模式在浏览器运行时读取 JSON；Static 模式把数据固化在构建产物中。
 
+构建时会尝试无损压缩本地 PNG 广告图，不改动 `data/uploads/` 的原图和配置路径。HTML 和 Static 保持 PNG 格式；Server 在浏览器支持 WebP 且原图内容匹配时使用无损 WebP，否则提供原图。
+
 ## HTML 运行时配置模式（推荐）
 
 HTML 模式是面向静态分发的新打包方式。构建者需要 Node.js 和 pnpm，但生成的 `web/` 不再依赖 Node.js；拿到成品的使用者只需要一个普通静态文件服务器。
@@ -166,6 +168,8 @@ HTML 模式的后台不需要登录，因为它没有服务端 API，也不能�
 
 编辑器也支持导入之前导出的配置 ZIP，继续编辑后再次导出。
 
+HTML 构建和编辑器导入、导出配置时都会移除 `accessProtection`（包括访问密码哈希）。HTML 和 Static 的内容均公开，不要将 Server 的原始配置或完整备份直接放入静态站点。已经发布过带访问保护字段的旧 JSON 时，请替换旧文件并清理缓存。
+
 ### 4. HTML 模式的能力边界
 
 HTML 模式完全运行在浏览器内，因此：
@@ -263,14 +267,16 @@ pnpm dev
 后台：http://localhost:3000/admin/
 ```
 
-默认后台账号由环境变量提供：
+后台账号通过 `ADMIN_USER`、`ADMIN_PASS` 配置。本地 `pnpm dev` 保留开发默认值。
 
-```dotenv
-ADMIN_USER=admin
-ADMIN_PASS=admin123
-```
+**生产环境升级提示：** Node.js 和 Docker 在启动时必须提供独立的 `ADMIN_PASS` 才能使用后台。未设置、留空或仍为开发默认密码时，后台登录返回 503，后台会话也不可用；前台正常运行。配置后重启服务即可，不需要修改站点数据。
 
-生产环境务必修改密码。
+### 请求保护与多实例部署
+
+- 同一来源的后台登录、前台访问密码验证分别计数。10 分钟窗口内连续失败 10 次后，后续请求返回 429 和 `Retry-After`，成功验证清零。两种验证的请求体上限均为 16 KiB。
+- 投稿沿用每个来源每小时 5 次的限制。后台单张图片最大 16 MiB，备份仍使用独立的分片上传。
+- 生产环境请通过可信反向代理接入，覆盖客户端提交的 `X-Forwarded-For` 和 `X-Real-IP`，传递真实来源 IP，并限制外部直接访问应用端口。无法识别的来源会共用限额。
+- 多个实例须共享可读写的 `DATA_DIR`，文件系统需支持排他创建与原子重命名。限流记录位于 `.request-limits/`，不记录明文 IP。使用同一份 `.session-secret` 或为所有实例配置相同的 `SESSION_SECRET`。独立磁盘之间不会自动同步限额或上传分片。
 
 ### 前台访问密码
 
@@ -282,6 +288,8 @@ ADMIN_PASS=admin123
 - HTML 和 Static 模式没有服务端校验能力，因此不支持该功能。
 
 ### Node.js 生产部署
+
+通过进程管理器或运行环境设置后台账号和密码，然后执行：
 
 ```bash
 pnpm install
@@ -314,11 +322,11 @@ Docker 使用 Server 模式，适合需要完整后台但不想手动维护 Node
 cp .env.example .env
 ```
 
-至少修改：
+在 `.env` 中填写 `ADMIN_USER`、`ADMIN_PASS`，按需修改端口：
 
 ```dotenv
-ADMIN_USER=admin
-ADMIN_PASS=change-this-password
+ADMIN_USER=
+ADMIN_PASS=
 PORT=3000
 ```
 
@@ -339,6 +347,8 @@ pnpm docker:down
 
 ### 直接运行镜像
 
+先在当前环境中设置并导出 `ADMIN_USER` 和 `ADMIN_PASS`。以下命令和 `pnpm docker:run` 只传递环境变量，不在命令行写入密码。
+
 ```bash
 mkdir -p ./go-nav-data
 
@@ -346,18 +356,18 @@ docker run -d \
   --name go-nav \
   --restart unless-stopped \
   -p 3000:3000 \
-  -e ADMIN_USER=admin \
-  -e ADMIN_PASS=change-this-password \
+  -e ADMIN_USER \
+  -e ADMIN_PASS \
   -v "$(pwd)/go-nav-data:/app/data" \
   doxwant/go-nav:latest
 ```
 
 容器内的数据目录固定为 `/app/data`。挂载目录为空时，镜像会初始化默认配置和素材；已有文件不会被覆盖。
 
-需要固定登录密钥时，可以额外设置：
+需要固定登录密钥时，在运行环境中填入独立的随机密钥：
 
 ```text
-SESSION_SECRET=change-this-to-a-long-random-string
+SESSION_SECRET=
 ```
 
 ## Static 模式
@@ -446,7 +456,7 @@ data/
 | ---------------------- | -------------------- | -------------------------------------- |
 | `BUILD_MODE`           | `server`             | `server`、`static` 或 `html`           |
 | `ADMIN_USER`           | `admin`              | Server 模式后台用户名                  |
-| `ADMIN_PASS`           | `admin123`           | Server 模式后台密码                    |
+| `ADMIN_PASS`           | 生产环境无默认值     | 使用后台时须设置独立密码               |
 | `SESSION_SECRET`       | 自动生成或运行时生成 | 登录 Session 密钥                      |
 | `DATA_DIR`             | `./data`             | Server 模式和构建时的数据目录          |
 | `DATA_FILE_FORMAT`     | `json`               | 配置文件优先格式，可选 `json` / `yaml` |

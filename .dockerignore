@@ -17,3 +17,14 @@ next-env.d.ts
 .vscode
 
 public/uploads
+
+# Server-only files must not become image defaults.
+data/.request-limits
+data/.session-secret
+data/.backup-imports
+data/uploads/.restore-*
+data/submissions.json*
+data/image-host.*
+data/image-host-assets.json
+data/sync.*
+go-nav-data

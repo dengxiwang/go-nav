@@ -108,10 +108,11 @@ export const CategorySidebar = memo(function CategorySidebar({
 
 		let cancelled = false;
 		void import("@/lib/client/pinyin-search")
-			.then(({ createPinyinVariants }) => {
+			.then(async ({ createPinyinVariants, mapSearchIndex }) => {
 				if (cancelled) return;
-				setSearchEntries(
-					displayCategories.map((category) => {
+				const index = await mapSearchIndex(
+					displayCategories,
+					(category) => {
 						const variants = createPinyinVariants(category.name);
 						return {
 							category,
@@ -119,8 +120,10 @@ export const CategorySidebar = memo(function CategorySidebar({
 							pinyin: variants.full,
 							pinyinInitials: variants.initials,
 						};
-					}),
+					},
+					() => cancelled,
 				);
+				if (index && !cancelled) setSearchEntries(index);
 			})
 			.catch(() => {
 				// 动态块加载失败时保留普通文本搜索。

@@ -252,8 +252,12 @@ export const saveAtom = atom(null, async (get, set) => {
 	set(savingAtom, true);
 	try {
 		if (isHtmlDeployment) {
-			downloadConfigZip(get(navAtom), get(websiteDataAtom));
-			set(dirtyAtom, false);
+			const nav = get(navAtom);
+			const websiteData = get(websiteDataAtom);
+			await downloadConfigZip(nav, websiteData);
+			if (nav === get(navAtom) && websiteData === get(websiteDataAtom)) {
+				set(dirtyAtom, false);
+			}
 			return { ok: true as const, exported: true as const };
 		}
 

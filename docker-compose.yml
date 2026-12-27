@@ -7,7 +7,7 @@ services:
       - "${PORT:-3000}:3000"
     environment:
       ADMIN_USER: ${ADMIN_USER:-admin}
-      ADMIN_PASS: ${ADMIN_PASS:-admin123}
+      ADMIN_PASS: "${ADMIN_PASS:-}"
       # Optional. Leave unset to auto-generate and persist in ./go-nav-data/.session-secret.
       # SESSION_SECRET: ${SESSION_SECRET}
     volumes:

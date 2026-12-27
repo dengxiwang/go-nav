@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 import type { NavConfig, SiteAccessProtectionConfig } from "@/types";
 
+const pbkdf2 = promisify(crypto.pbkdf2);
 const PASSWORD_HASH_PREFIX = "pbkdf2-sha256";
 const PASSWORD_ITERATIONS = 210_000;
 const PASSWORD_KEY_LENGTH = 32;
@@ -9,9 +11,9 @@ const PASSWORD_MAX_LENGTH = 128;
 
 export class SiteAccessConfigError extends Error {}
 
-export function hashSiteAccessPassword(password: string): string {
+export async function hashSiteAccessPassword(password: string): Promise<string> {
 	const salt = crypto.randomBytes(16);
-	const digest = crypto.pbkdf2Sync(
+	const digest = await pbkdf2(
 		password,
 		salt,
 		PASSWORD_ITERATIONS,
@@ -26,10 +28,10 @@ export function hashSiteAccessPassword(password: string): string {
 	].join("$");
 }
 
-export function verifySiteAccessPassword(
+export async function verifySiteAccessPassword(
 	password: string,
 	passwordHash: string,
-): boolean {
+): Promise<boolean> {
 	const [prefix, iterationsRaw, saltRaw, digestRaw] = passwordHash.split("$");
 	const iterations = Number(iterationsRaw);
 	if (
@@ -48,7 +50,7 @@ export function verifySiteAccessPassword(
 		if (salt.length !== 16 || expected.length !== PASSWORD_KEY_LENGTH) {
 			return false;
 		}
-		const actual = crypto.pbkdf2Sync(
+		const actual = await pbkdf2(
 			password,
 			salt,
 			iterations,
@@ -64,10 +66,10 @@ export function verifySiteAccessPassword(
 /**
  * 合并后台提交的访问配置，并确保明文密码和 UI 状态不会写入 nav 文件。
  */
-export function prepareNavForWrite(
+export async function prepareNavForWrite(
 	incoming: NavConfig,
 	current: NavConfig,
-): NavConfig {
+): Promise<NavConfig> {
 	const submitted = incoming.accessProtection;
 	const existing = current.accessProtection;
 
@@ -102,7 +104,7 @@ export function prepareNavForWrite(
 				`访问密码长度需为 ${PASSWORD_MIN_LENGTH}–${PASSWORD_MAX_LENGTH} 个字符`,
 			);
 		}
-		passwordHash = hashSiteAccessPassword(newPassword);
+		passwordHash = await hashSiteAccessPassword(newPassword);
 	}
 
 	if (submitted.enabled === true && !passwordHash) {

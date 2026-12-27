@@ -33,6 +33,8 @@ if (!fs.existsSync(path.join(outputDir, "index.html"))) {
 for (const baseName of ["nav", "website"]) {
 	const source = resolveStructuredFile(baseName);
 	const data = parseStructuredFile(source);
+	// HTML 托管会公开整个 JSON；与 toPublicNavConfig 保持一致。
+	if (baseName === "nav") delete data.accessProtection;
 	const destination = path.join(outputDir, `${baseName}.json`);
 	fs.writeFileSync(destination, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 	console.log(`[build:html] ✔ 已生成 ${destination}`);

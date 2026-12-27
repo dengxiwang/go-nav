@@ -7,6 +7,8 @@ import type {
 	SubmissionInput,
 } from "@/types";
 import { requireAdminAuth } from "@/lib/server/api-auth";
+import { readLimitedBody } from "@/lib/server/limited-body";
+import { createRequestLimit } from "@/lib/server/request-limit";
 import { revalidateFrontendPaths } from "@/lib/server/revalidate-frontend";
 import {
 	createSubmission,
@@ -33,10 +35,7 @@ const MAX_BODY_SIZE = 32 * 1024;
 const RATE_LIMIT_WINDOW = 60 * 60 * 1000;
 const RATE_LIMIT_MAX = 5;
 
-const submissionRateLimits = new Map<
-	string,
-	{ count: number; resetAt: number }
->();
+const checkSubmission = createRequestLimit("submission", RATE_LIMIT_MAX, RATE_LIMIT_WINDOW);
 
 function json(
 	body: unknown,
@@ -48,17 +47,13 @@ function json(
 }
 
 async function readJsonBody(req: Request): Promise<unknown> {
-	const contentLength = Number.parseInt(
-		req.headers.get("content-length") ?? "",
-		10,
+	const bytes = await readLimitedBody(
+		req,
+		MAX_BODY_SIZE,
+		() => new Error("提交内容过大"),
 	);
-	if (Number.isFinite(contentLength) && contentLength > MAX_BODY_SIZE) {
-		throw new Error("提交内容过大");
-	}
-	const text = await req.text();
-	if (text.length > MAX_BODY_SIZE) throw new Error("提交内容过大");
 	try {
-		return JSON.parse(text) as unknown;
+		return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 	} catch {
 		throw new Error("提交内容格式不正确");
 	}
@@ -120,26 +115,6 @@ function parseSubmissionInput(value: unknown): SubmissionInput {
 	return input;
 }
 
-function getClientKey(req: Request): string {
-	const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-	return forwarded || req.headers.get("x-real-ip")?.trim() || "unknown";
-}
-
-function consumeRateLimit(key: string): boolean {
-	const now = Date.now();
-	const current = submissionRateLimits.get(key);
-	if (!current || current.resetAt <= now) {
-		submissionRateLimits.set(key, {
-			count: 1,
-			resetAt: now + RATE_LIMIT_WINDOW,
-		});
-		return true;
-	}
-	if (current.count >= RATE_LIMIT_MAX) return false;
-	current.count += 1;
-	return true;
-}
-
 function hasPendingDuplicate(items: SiteSubmission[], url: string): boolean {
 	return items.some(
 		(item) =>
@@ -157,10 +132,14 @@ export async function POST(req: Request) {
 		const input = parseSubmissionInput(await readJsonBody(req));
 		// 蜜罐字段命中时返回与正常提交一致的响应，但不写入审核队列。
 		if (input.company?.trim()) return json({ ok: true }, { status: 201 });
-		if (!consumeRateLimit(getClientKey(req))) {
+		const limit = await checkSubmission(req).catch(() => null);
+		if (!limit) {
+			return json({ error: "暂时无法提交，请稍后重试" }, { status: 503 });
+		}
+		if (!limit.allowed) {
 			return json(
 				{ error: "提交过于频繁，请稍后再试" },
-				{ status: 429 },
+				{ status: 429, headers: { "Retry-After": String(limit.retryAfter) } },
 			);
 		}
 		return await withSubmissionMutationLock(() => {
