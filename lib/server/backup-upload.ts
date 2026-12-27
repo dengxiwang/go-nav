@@ -1,4 +1,5 @@
-import fs from "node:fs";
+import { promises as fs } from "node:fs";
+import { withFileLock } from "./file-lock";
 import path from "node:path";
 import {
 	BACKUP_IMPORT_CHUNK_BYTES,
@@ -59,19 +60,19 @@ function dataPath(uploadId: string): string {
 	return path.join(uploadDir(uploadId), "backup.zip.part");
 }
 
-function readMeta(uploadId: string): UploadMeta {
+async function readMeta(uploadId: string): Promise<UploadMeta> {
 	try {
-		return JSON.parse(fs.readFileSync(metaPath(uploadId), "utf8")) as UploadMeta;
+		return JSON.parse(await fs.readFile(metaPath(uploadId), "utf8")) as UploadMeta;
 	} catch {
 		throw new Error("备份上传会话不存在或已过期，请重新上传");
 	}
 }
 
-function writeMeta(uploadId: string, meta: UploadMeta): void {
+async function writeMeta(uploadId: string, meta: UploadMeta): Promise<void> {
 	const file = metaPath(uploadId);
 	const tempFile = `${file}.tmp`;
-	fs.writeFileSync(tempFile, JSON.stringify(meta), "utf8");
-	fs.renameSync(tempFile, file);
+	await fs.writeFile(tempFile, JSON.stringify(meta), "utf8");
+	await fs.rename(tempFile, file);
 }
 
 function assertMatchingMeta(
@@ -86,20 +87,19 @@ function assertMatchingMeta(
 	}
 }
 
-function cleanupExpiredUploads(now = Date.now()): void {
-	if (!fs.existsSync(UPLOAD_ROOT)) return;
-	for (const name of fs.readdirSync(UPLOAD_ROOT)) {
+async function cleanupExpiredUploads(now = Date.now()): Promise<void> {
+	for (const name of await fs.readdir(UPLOAD_ROOT)) {
 		if (!UPLOAD_ID_PATTERN.test(name)) continue;
 		const dir = uploadDir(name);
 		try {
-			const meta = readMeta(name);
+			const meta = await readMeta(name);
 			if (now - meta.updatedAt <= UPLOAD_TTL_MS) continue;
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		} catch {
 			try {
-				const stat = fs.statSync(dir);
+				const stat = await fs.stat(dir);
 				if (now - stat.mtimeMs > UPLOAD_TTL_MS) {
-					fs.rmSync(dir, { recursive: true, force: true });
+					await fs.rm(dir, { recursive: true, force: true });
 				}
 			} catch {
 				// 清理临时文件失败不应中断当前还原。
@@ -112,7 +112,7 @@ export function storeBackupUploadChunk(
 	descriptorInput: BackupUploadDescriptor,
 	chunkIndex: number,
 	chunk: Buffer,
-): { receivedChunks: number } {
+): Promise<{ receivedChunks: number }> {
 	const descriptor = validateDescriptor(descriptorInput);
 	if (
 		!Number.isSafeInteger(chunkIndex) ||
@@ -130,56 +130,59 @@ export function storeBackupUploadChunk(
 		throw new Error("备份分片大小不正确，请重新上传");
 	}
 
-	if (chunkIndex === 0) {
-		cleanupExpiredUploads();
-		fs.mkdirSync(UPLOAD_ROOT, { recursive: true });
-		const dir = uploadDir(descriptor.uploadId);
-		fs.rmSync(dir, { recursive: true, force: true });
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(dataPath(descriptor.uploadId), Buffer.alloc(0));
-		writeMeta(descriptor.uploadId, {
-			fileSize: descriptor.fileSize,
-			chunkCount: descriptor.chunkCount,
-			nextIndex: 0,
-			updatedAt: Date.now(),
-		});
-	}
+	return withFileLock(uploadDir(descriptor.uploadId) + ".lock", async () => {
+		if (chunkIndex === 0) {
+			await cleanupExpiredUploads();
+			const dir = uploadDir(descriptor.uploadId);
+			await fs.rm(dir, { recursive: true, force: true });
+			await fs.mkdir(dir, { recursive: true });
+			await fs.writeFile(dataPath(descriptor.uploadId), Buffer.alloc(0));
+			await writeMeta(descriptor.uploadId, {
+				fileSize: descriptor.fileSize,
+				chunkCount: descriptor.chunkCount,
+				nextIndex: 0,
+				updatedAt: Date.now(),
+			});
+		}
 
-	const meta = readMeta(descriptor.uploadId);
-	assertMatchingMeta(meta, descriptor);
-	if (chunkIndex < meta.nextIndex) {
+		const meta = await readMeta(descriptor.uploadId);
+		assertMatchingMeta(meta, descriptor);
+		if (chunkIndex < meta.nextIndex) {
+			return { receivedChunks: meta.nextIndex };
+		}
+		if (chunkIndex !== meta.nextIndex) {
+			throw new Error(`缺少第 ${meta.nextIndex + 1} 个备份分片`);
+		}
+
+		await fs.appendFile(dataPath(descriptor.uploadId), chunk);
+		meta.nextIndex += 1;
+		meta.updatedAt = Date.now();
+		await writeMeta(descriptor.uploadId, meta);
 		return { receivedChunks: meta.nextIndex };
-	}
-	if (chunkIndex !== meta.nextIndex) {
-		throw new Error(`缺少第 ${meta.nextIndex + 1} 个备份分片`);
-	}
-
-	fs.appendFileSync(dataPath(descriptor.uploadId), chunk);
-	meta.nextIndex += 1;
-	meta.updatedAt = Date.now();
-	writeMeta(descriptor.uploadId, meta);
-	return { receivedChunks: meta.nextIndex };
+	});
 }
 
 export function consumeBackupUpload(
 	descriptorInput: BackupUploadDescriptor,
-): Buffer {
+): Promise<Buffer> {
 	const descriptor = validateDescriptor(descriptorInput);
 	const dir = uploadDir(descriptor.uploadId);
-	try {
-		const meta = readMeta(descriptor.uploadId);
-		assertMatchingMeta(meta, descriptor);
-		if (meta.nextIndex !== descriptor.chunkCount) {
-			throw new Error(
-				`备份上传不完整，还缺少 ${descriptor.chunkCount - meta.nextIndex} 个分片`,
-			);
+	return withFileLock(dir + ".lock", async () => {
+		try {
+			const meta = await readMeta(descriptor.uploadId);
+			assertMatchingMeta(meta, descriptor);
+			if (meta.nextIndex !== descriptor.chunkCount) {
+				throw new Error(
+					`备份上传不完整，还缺少 ${descriptor.chunkCount - meta.nextIndex} 个分片`,
+				);
+			}
+			const file = dataPath(descriptor.uploadId);
+			if ((await fs.stat(file)).size !== descriptor.fileSize) {
+				throw new Error("备份上传后的文件大小不一致，请重新上传");
+			}
+			return await fs.readFile(file);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
 		}
-		const file = dataPath(descriptor.uploadId);
-		if (fs.statSync(file).size !== descriptor.fileSize) {
-			throw new Error("备份上传后的文件大小不一致，请重新上传");
-		}
-		return fs.readFileSync(file);
-	} finally {
-		fs.rmSync(dir, { recursive: true, force: true });
-	}
+	});
 }

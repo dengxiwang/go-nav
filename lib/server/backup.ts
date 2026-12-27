@@ -1,4 +1,5 @@
-import fs from "node:fs";
+import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { isExecutablePlugin } from "@/lib/plugin-config";
 import {
@@ -50,26 +51,26 @@ function safeUploadName(name: string): string | null {
 	return base;
 }
 
-function readAllUploads(): ZipEntry[] {
-	if (!fs.existsSync(UPLOADS_DIR)) return [];
-	const entries: ZipEntry[] = [];
-	for (const file of fs.readdirSync(UPLOADS_DIR)) {
-		const full = path.join(UPLOADS_DIR, file);
+async function* readAllUploads(): AsyncGenerator<ZipEntry> {
+	const files = await fs.readdir(UPLOADS_DIR, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	});
+	// 顺序读取，避免大量素材同时占用文件描述符或跟随符号链接。
+	for (const file of files) {
+		if (!file.isFile() || file.name.startsWith(".restore-")) continue;
 		try {
-			const stat = fs.statSync(full);
-			if (!stat.isFile()) continue;
-			entries.push({
-				name: `uploads/${file}`,
-				data: fs.readFileSync(full),
-			});
+			yield {
+				name: `uploads/${file.name}`,
+				data: await fs.readFile(path.join(UPLOADS_DIR, file.name)),
+			};
 		} catch {
 			// 单个素材读取失败不应中断整包导出。
 		}
 	}
-	return entries;
 }
 
-export function createDataBackupZip(): Buffer {
+async function* readBackupEntries(): AsyncGenerator<ZipEntry> {
 	const websiteData = readWebsiteData();
 	const nav = readNav();
 	const submissionData = readSubmissionData();
@@ -78,7 +79,7 @@ export function createDataBackupZip(): Buffer {
 		scope: "go-nav-data",
 		exportTime: new Date().toISOString(),
 	};
-	const entries: ZipEntry[] = [
+	yield* [
 		{
 			name: "meta.json",
 			data: Buffer.from(JSON.stringify(meta, null, 2), "utf8"),
@@ -89,19 +90,22 @@ export function createDataBackupZip(): Buffer {
 			name: "submissions.json",
 			data: Buffer.from(JSON.stringify(submissionData, null, 2), "utf8"),
 		},
-		...readAllUploads(),
 	];
-	return createZip(entries);
+	yield* readAllUploads();
+}
+
+export function createDataBackupZip(): Promise<Buffer> {
+	return createZip(readBackupEntries());
 }
 
 export function createBackupFileName(date = new Date()): string {
 	return `go-nav-backup-${date.toISOString().slice(0, 10)}.zip`;
 }
 
-export function restoreDataBackupZip(buf: Buffer): BackupRestoreResult {
+export async function restoreDataBackupZip(buf: Buffer): Promise<BackupRestoreResult> {
 	let entries: ZipEntry[];
 	try {
-		entries = parseZip(buf, {
+		entries = await parseZip(buf, {
 			maxEntries: 4096,
 			maxEntryUncompressedBytes: MAX_BACKUP_ENTRY_BYTES,
 			maxTotalUncompressedBytes: MAX_BACKUP_UNCOMPRESSED_BYTES,
@@ -169,9 +173,16 @@ export function restoreDataBackupZip(buf: Buffer): BackupRestoreResult {
 	if (nav) writeNav(nav);
 	if (submissionData) writeSubmissionData(submissionData);
 	if (uploads.length > 0) {
-		fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+		await fs.mkdir(UPLOADS_DIR, { recursive: true });
 		for (const u of uploads) {
-			fs.writeFileSync(path.join(UPLOADS_DIR, u.name), u.data);
+			const tmp = path.join(UPLOADS_DIR, `.restore-${randomUUID()}`);
+			try {
+				await fs.writeFile(tmp, u.data);
+				await fs.rename(tmp, path.join(UPLOADS_DIR, u.name));
+			} catch (error) {
+				await fs.unlink(tmp).catch(() => {});
+				throw error;
+			}
 		}
 	}
 

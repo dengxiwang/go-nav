@@ -1,6 +1,7 @@
 // scripts/copy-standalone-assets.mjs
 import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { optimizeAdImages } from './optimize-ad-images.mjs';
 
 const root = process.cwd();
 const standaloneDir = join(root, '.next', 'standalone');
@@ -21,3 +22,6 @@ if (existsSync(publicSrc)) {
   cpSync(publicSrc, publicDest, { recursive: true });
   console.log('✅ Copied public/ to standalone');
 }
+
+const dataDir = process.env.DATA_DIR || join(root, 'data');
+await optimizeAdImages(dataDir, join(dataDir, 'uploads'), join(standaloneDir, '.next', 'ad-images'));

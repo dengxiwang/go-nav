@@ -6,7 +6,12 @@
  *
  * 不依赖第三方库，只用 Node 内置 zlib。
  */
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { setImmediate as yieldToIO } from "node:timers/promises";
+import zlib from "node:zlib";
+
+const deflate = promisify(zlib.deflateRaw);
+const inflate = promisify(zlib.inflateRaw);
 
 export interface ZipEntry {
 	name: string;
@@ -31,9 +36,20 @@ const CRC_TABLE = (() => {
 	return t;
 })();
 
-function crc32(buf: Buffer): number {
+async function crc32(buf: Buffer): Promise<number> {
+	if (zlib.crc32) {
+		const step = 4 * 1024 * 1024;
+		let checksum = 0;
+		for (let offset = 0; offset < buf.length; offset += step) {
+			if (offset) await yieldToIO();
+			checksum = zlib.crc32(buf.subarray(offset, offset + step), checksum);
+		}
+		return checksum;
+	}
+	// 兼容尚未提供原生 crc32 的旧版 Node 20。
 	let c = 0xffffffff;
 	for (let i = 0; i < buf.length; i++) {
+		if (i && i % (1024 * 1024) === 0) await yieldToIO();
 		c = (CRC_TABLE[(c ^ buf[i]) & 0xff] ?? 0) ^ (c >>> 8);
 	}
 	return (c ^ 0xffffffff) >>> 0;
@@ -52,19 +68,23 @@ function dosTime(date: Date): { time: number; date: number } {
 }
 
 /** 将多个文件打包为 ZIP。 */
-export function createZip(entries: ZipEntry[]): Buffer {
+export async function createZip(
+	entries: Iterable<ZipEntry> | AsyncIterable<ZipEntry>,
+): Promise<Buffer> {
 	const now = new Date();
 	const dt = dosTime(now);
 	const localParts: Buffer[] = [];
 	const cdParts: Buffer[] = [];
 	let offset = 0;
+	let count = 0;
 
-	for (const entry of entries) {
+	for await (const entry of entries) {
+		count++;
 		const nameBuf = Buffer.from(entry.name, "utf8");
 		const uncompressed = entry.data;
-		const crc = crc32(uncompressed);
+		const crc = await crc32(uncompressed);
 
-		const deflated = deflateRawSync(uncompressed);
+		const deflated = await deflate(uncompressed);
 		let method: number;
 		let compressed: Buffer;
 		if (uncompressed.length > 0 && deflated.length < uncompressed.length) {
@@ -122,8 +142,8 @@ export function createZip(entries: ZipEntry[]): Buffer {
 	eocd.writeUInt32LE(0x06054b50, 0);
 	eocd.writeUInt16LE(0, 4);
 	eocd.writeUInt16LE(0, 6);
-	eocd.writeUInt16LE(entries.length, 8);
-	eocd.writeUInt16LE(entries.length, 10);
+	eocd.writeUInt16LE(count, 8);
+	eocd.writeUInt16LE(count, 10);
 	eocd.writeUInt32LE(cdSize, 12);
 	eocd.writeUInt32LE(cdOffset, 16);
 	eocd.writeUInt16LE(0, 20);
@@ -132,10 +152,10 @@ export function createZip(entries: ZipEntry[]): Buffer {
 }
 
 /** 解析 ZIP 二进制内容，返回所有文件。 */
-export function parseZip(
+export async function parseZip(
 	buf: Buffer,
 	options: ParseZipOptions = {},
-): ZipEntry[] {
+): Promise<ZipEntry[]> {
 	const maxEntries = options.maxEntries ?? Number.POSITIVE_INFINITY;
 	const maxEntryBytes =
 		options.maxEntryUncompressedBytes ?? Number.POSITIVE_INFINITY;
@@ -221,9 +241,9 @@ export function parseZip(
 			if (compressedSize !== uncompressedSize) {
 				throw new Error("ZIP 未压缩条目的大小无效");
 			}
-			data = Buffer.from(compressedData);
+			data = compressedData;
 		} else if (method === 8) {
-			data = inflateRawSync(compressedData, {
+			data = await inflate(compressedData, {
 				maxOutputLength: Math.max(1, uncompressedSize),
 			});
 		} else {
@@ -232,7 +252,7 @@ export function parseZip(
 		if (data.length !== uncompressedSize) {
 			throw new Error("ZIP 条目解压后的大小不一致");
 		}
-		if (crc32(data) !== expectedCrc) {
+		if ((await crc32(data)) !== expectedCrc) {
 			throw new Error("ZIP 条目校验失败，文件可能已损坏");
 		}
 		entries.push({ name, data });

@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { optimizeAdImages } from "./optimize-ad-images.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -53,6 +54,7 @@ if (!fs.existsSync(SRC)) {
 }
 
 copyDir(SRC, DEST);
+await optimizeAdImages(DATA_DIR, DEST);
 
 const count = countFiles(DEST);
 console.log(`[sync-uploads] ✔ 已同步 ${count} 个文件：${SRC} -> ${DEST}`);

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
+import { getAdVariant } from "@/lib/server/ad-images";
 import { UPLOADS_DIR } from "@/lib/server/paths";
 
 const MIME: Record<string, string> = {
@@ -23,38 +24,50 @@ export async function GET(
 	{ params }: { params: Promise<{ path: string[] }> },
 ) {
 	const { path: segs } = await params;
-	const target = path.join(UPLOADS_DIR, ...segs);
+	let target = path.join(UPLOADS_DIR, ...segs);
 	const rel = path.relative(UPLOADS_DIR, target);
 	if (rel.startsWith("..") || path.isAbsolute(rel)) {
 		return NextResponse.json({ error: "forbidden" }, { status: 403 });
 	}
-	if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+	let stat = await fs.promises.stat(target).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+		throw error;
+	});
+	if (!stat?.isFile()) {
 		return NextResponse.json({ error: "not found" }, { status: 404 });
 	}
-	const stat = fs.statSync(target);
+	const negotiable = segs.length === 1 && target.toLowerCase().endsWith(".png");
+	if (negotiable && req.headers.get("accept")?.split(",").some((type) => type.trim() === "image/webp")) {
+		const variant = await getAdVariant(target, stat);
+		if (variant) ({ target, stat } = variant);
+	}
 	const ext = path.extname(target).toLowerCase();
 	const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
 	const lastModified = stat.mtime.toUTCString();
-	if (req.headers.get("if-none-match") === etag) {
-		return new Response(null, { status: 304, headers: { ETag: etag } });
+	const validators = new Headers({ ETag: etag });
+	if (negotiable) validators.set("Vary", "Accept");
+	const ifNoneMatch = req.headers.get("if-none-match");
+	if (ifNoneMatch === etag) {
+		return new Response(null, { status: 304, headers: validators });
 	}
 	const ifModifiedSince = req.headers.get("if-modified-since");
-	if (ifModifiedSince && Number.isFinite(Date.parse(ifModifiedSince))) {
+	if (!ifNoneMatch && ifModifiedSince && Number.isFinite(Date.parse(ifModifiedSince))) {
 		if (stat.mtime.getTime() <= Date.parse(ifModifiedSince)) {
-			return new Response(null, { status: 304, headers: { ETag: etag } });
+			return new Response(null, { status: 304, headers: validators });
 		}
 	}
 	const headers = new Headers({
 		"Content-Type": MIME[ext] || "application/octet-stream",
 		"Content-Length": String(stat.size),
 		"Cache-Control": "public, max-age=31536000, immutable",
-		ETag: etag,
+		...Object.fromEntries(validators),
 		"Last-Modified": lastModified,
 		"X-Content-Type-Options": "nosniff",
 	});
 	if (ext === ".svg") {
 		headers.set("Content-Security-Policy", "script-src 'none'; sandbox");
 	}
+	if (req.method === "HEAD") return new Response(null, { headers });
 	const stream = Readable.toWeb(fs.createReadStream(target));
 	return new Response(stream as ReadableStream<Uint8Array>, {
 		headers,

@@ -3,6 +3,31 @@ import { NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySession } from "@/lib/server/auth";
 import { saveImageAsset } from "@/lib/server/image-hosting";
 import { readNav } from "@/lib/server/store";
+import { BodyTooLargeError } from "@/lib/server/limited-body";
+
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const MAX_FORM_BYTES = MAX_IMAGE_BYTES + 64 * 1024;
+
+async function readUploadForm(req: Request): Promise<FormData> {
+	if (Number(req.headers.get("content-length")) > MAX_FORM_BYTES) {
+		await req.body?.cancel().catch(() => {});
+		throw new BodyTooLargeError();
+	}
+	let size = 0;
+	const limited = req.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			size += chunk.byteLength;
+			if (size > MAX_FORM_BYTES) throw new BodyTooLargeError();
+			controller.enqueue(chunk);
+		},
+	}));
+	try {
+		return await new Response(limited, { headers: req.headers }).formData();
+	} catch (error) {
+		if (size > MAX_FORM_BYTES) throw new BodyTooLargeError();
+		throw error;
+	}
+}
 
 const ALLOWED_UPLOAD_TYPES = new Map([
 	["image/png", [".png"]],
@@ -46,11 +71,12 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: "需要 multipart/form-data" }, { status: 400 });
 	}
 	try {
-		const form = await req.formData();
+		const form = await readUploadForm(req);
 		const file = form.get("file");
 		if (!(file instanceof Blob)) {
 			return NextResponse.json({ error: "缺少 file 字段" }, { status: 400 });
 		}
+		if (file.size > MAX_IMAGE_BYTES) throw new BodyTooLargeError();
 		const originalName =
 			(file as unknown as { name?: string }).name || `upload-${Date.now()}.bin`;
 		if (!isAllowedUpload(file.type, originalName)) {
@@ -68,6 +94,9 @@ export async function POST(req: Request) {
 		});
 		return NextResponse.json({ url });
 	} catch (e) {
+		if (e instanceof BodyTooLargeError) {
+			return NextResponse.json({ error: "图片大小不能超过 16 MB" }, { status: 413 });
+		}
 		return NextResponse.json({ error: (e as Error).message }, { status: 500 });
 	}
 }

@@ -11,6 +11,7 @@ import {
 	type BackupImportAction,
 } from "@/lib/backup-import";
 import { SESSION_COOKIE, verifySession } from "@/lib/server/auth";
+import { readLimitedBody } from "@/lib/server/limited-body";
 import { revalidateFrontendPaths } from "@/lib/server/revalidate-frontend";
 import {
 	createBackupFileName,
@@ -47,19 +48,12 @@ function readUploadDescriptor(req: Request): BackupUploadDescriptor {
 	};
 }
 
-async function readRequestBuffer(req: Request, maxBytes: number): Promise<Buffer> {
-	const contentLength = req.headers.get("content-length");
-	if (contentLength && /^\d+$/.test(contentLength)) {
-		const declaredBytes = Number(contentLength);
-		if (declaredBytes > maxBytes) throw new RequestBodyTooLargeError();
-	}
-	const ab = await req.arrayBuffer();
-	if (ab.byteLength > maxBytes) throw new RequestBodyTooLargeError();
-	return Buffer.from(ab);
+function readRequestBuffer(req: Request, maxBytes: number): Promise<Buffer> {
+	return readLimitedBody(req, maxBytes, () => new RequestBodyTooLargeError());
 }
 
-function restoreBackup(buf: Buffer) {
-	const restored = restoreDataBackupZip(buf);
+async function restoreBackup(buf: Buffer) {
+	const restored = await restoreDataBackupZip(buf);
 	revalidateFrontendPaths();
 	return NextResponse.json({ ok: true, restored });
 }
@@ -75,12 +69,22 @@ export async function GET() {
 		return NextResponse.json({ error: "未登录" }, { status: 401 });
 	}
 	try {
-		const zipBuf = createDataBackupZip();
-		// Buffer 是 Uint8Array 的子类，可直接作为 Response Body
-		return new NextResponse(new Uint8Array(zipBuf), {
+		const zipBuf = await createDataBackupZip();
+		// 按需发送已有缓冲区的视图，避免 Response 再复制整个备份。
+		let offset = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				const chunk = zipBuf.subarray(offset, offset + 64 * 1024);
+				offset += chunk.length;
+				controller.enqueue(chunk);
+				if (offset === zipBuf.length) controller.close();
+			},
+		});
+		return new NextResponse(body, {
 			status: 200,
 			headers: {
 				"Content-Type": "application/zip",
+				"Content-Length": String(zipBuf.length),
 				"Content-Disposition": `attachment; filename="${createBackupFileName()}"`,
 				"Cache-Control": "no-store",
 			},
@@ -114,13 +118,13 @@ export async function POST(req: Request) {
 			if (chunk.length === 0) {
 				return NextResponse.json({ error: "备份分片不能为空" }, { status: 400 });
 			}
-			const stored = storeBackupUploadChunk(descriptor, chunkIndex, chunk);
+			const stored = await storeBackupUploadChunk(descriptor, chunkIndex, chunk);
 			return NextResponse.json({ ok: true, ...stored });
 		}
 
 		if (action === "complete") {
-			const buf = consumeBackupUpload(readUploadDescriptor(req));
-			return restoreBackup(buf);
+			const buf = await consumeBackupUpload(readUploadDescriptor(req));
+			return await restoreBackup(buf);
 		}
 
 		if (action) {
@@ -137,7 +141,7 @@ export async function POST(req: Request) {
 				{ status: 400 },
 			);
 		}
-		return restoreBackup(buf);
+		return await restoreBackup(buf);
 	} catch (e) {
 		if (e instanceof RequestBodyTooLargeError) {
 			return NextResponse.json(

@@ -8,7 +8,7 @@ import {
 	useState,
 } from "react";
 import type { PinyinSearchIndexEntry } from "@/lib/client/pinyin-search";
-import { getLocalSearchScore } from "./search-bar.utils";
+import { getLocalSearchResults } from "./search-bar.utils";
 import type { SearchBarSite } from "./search-bar.types";
 
 export function useLocalSearch({
@@ -62,14 +62,14 @@ export function useLocalSearch({
 
 		let cancelled = false;
 		void import("@/lib/client/pinyin-search")
-			.then(({ buildPinyinSearchIndexEntry }) => {
+			.then(async ({ buildPinyinSearchIndexEntry, mapSearchIndex }) => {
 				if (cancelled) return;
-				setSearchIndex(
-					sites.map((site) => ({
-						site,
-						...buildPinyinSearchIndexEntry(site),
-					})),
+				const index = await mapSearchIndex(
+					sites,
+					(site) => ({ site, ...buildPinyinSearchIndexEntry(site) }),
+					() => cancelled,
 				);
+				if (index && !cancelled) setSearchIndex(index);
 			})
 			.catch(() => {
 				// 动态块加载失败时保留上面的普通文本索引。
@@ -87,16 +87,7 @@ export function useLocalSearch({
 		const normalizedQuery = deferredQuery.trim().toLowerCase();
 		if (!normalizedQuery) return [] as SearchBarSite[];
 
-		return searchIndex
-			.map((entry, index) => ({
-				site: entry.site,
-				score: getLocalSearchScore(normalizedQuery, entry),
-				index,
-			}))
-			.filter((entry) => Number.isFinite(entry.score))
-			.sort((a, b) => a.score - b.score || a.index - b.index)
-			.slice(0, 10)
-			.map((entry) => entry.site);
+		return getLocalSearchResults(normalizedQuery, searchIndex);
 	}, [deferredQuery, isLocal, searchIndex]);
 	const markSearchIndexReady = useCallback(
 		() => {

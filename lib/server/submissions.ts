@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
-import path from "node:path";
+import { withFileLock } from "./file-lock";
 import type {
 	SiteSubmission,
 	SubmissionData,
@@ -11,72 +10,7 @@ import { readJsonOr, writeJsonAtomic } from "@/lib/server/store";
 
 const EMPTY_SUBMISSIONS: SubmissionData = { submissions: [] };
 const SUBMISSIONS_LOCK_FILE = `${SUBMISSIONS_FILE}.lock`;
-const LOCK_TIMEOUT_MS = 5_000;
-const STALE_LOCK_MS = 30_000;
-const LOCK_RETRY_MS = 25;
-
 let localMutationQueue: Promise<void> = Promise.resolve();
-
-function hasErrorCode(error: unknown, code: string): boolean {
-	return (error as NodeJS.ErrnoException)?.code === code;
-}
-
-function wait(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function removeStaleLock(): Promise<boolean> {
-	try {
-		const stat = await fs.stat(SUBMISSIONS_LOCK_FILE);
-		if (Date.now() - stat.mtimeMs <= STALE_LOCK_MS) return false;
-		await fs.unlink(SUBMISSIONS_LOCK_FILE);
-		return true;
-	} catch (error) {
-		if (hasErrorCode(error, "ENOENT")) return true;
-		throw error;
-	}
-}
-
-async function acquireSubmissionFileLock(): Promise<() => Promise<void>> {
-	await fs.mkdir(path.dirname(SUBMISSIONS_LOCK_FILE), { recursive: true });
-	const deadline = Date.now() + LOCK_TIMEOUT_MS;
-
-	while (Date.now() < deadline) {
-		const token = randomUUID();
-		let handle: Awaited<ReturnType<typeof fs.open>>;
-		try {
-			handle = await fs.open(SUBMISSIONS_LOCK_FILE, "wx", 0o600);
-		} catch (error) {
-			if (!hasErrorCode(error, "EEXIST")) throw error;
-			if (await removeStaleLock()) continue;
-			await wait(LOCK_RETRY_MS);
-			continue;
-		}
-
-		try {
-			await handle.writeFile(token, "utf-8");
-		} catch (error) {
-			await handle.close().catch(() => undefined);
-			await fs.unlink(SUBMISSIONS_LOCK_FILE).catch(() => undefined);
-			throw error;
-		}
-
-		return async () => {
-			try {
-				await handle.close();
-			} finally {
-				try {
-					const owner = await fs.readFile(SUBMISSIONS_LOCK_FILE, "utf-8");
-					if (owner === token) await fs.unlink(SUBMISSIONS_LOCK_FILE);
-				} catch (error) {
-					if (!hasErrorCode(error, "ENOENT")) throw error;
-				}
-			}
-		};
-	}
-
-	throw new Error("投稿队列正在被其他操作占用，请稍后重试");
-}
 
 /**
  * 投稿的“读取 -> 判断 -> 写入”必须在同一把锁内完成。
@@ -85,14 +19,9 @@ async function acquireSubmissionFileLock(): Promise<() => Promise<void>> {
 export function withSubmissionMutationLock<T>(
 	task: () => T | Promise<T>,
 ): Promise<T> {
-	const operation = localMutationQueue.then(async () => {
-		const release = await acquireSubmissionFileLock();
-		try {
-			return await task();
-		} finally {
-			await release();
-		}
-	});
+	const operation = localMutationQueue.then(() =>
+		withFileLock(SUBMISSIONS_LOCK_FILE, task),
+	);
 	localMutationQueue = operation.then(
 		() => undefined,
 		() => undefined,

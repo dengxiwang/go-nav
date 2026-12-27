@@ -477,7 +477,7 @@ export async function runDataSync(
 			}
 		} else if (action === "push") {
 			await logProgress("info", "正在打包本地备份数据...");
-			const zip = createDataBackupZip();
+			const zip = await createDataBackupZip();
 			await logProgress("info", `备份打包完成，大小 ${formatBytes(zip.length)}。`);
 			const remote = await pushToWebDav(config.webdav, zip);
 			result = {
@@ -493,7 +493,7 @@ export async function runDataSync(
 			await logProgress("info", "正在拉取远端 WebDAV 备份...");
 			const { remote, zip } = await pullFromWebDav(config.webdav, options.target);
 			await logProgress("info", `拉取完成，大小 ${formatBytes(zip.length)}。`);
-			const restored = restoreDataBackupZip(zip);
+			const restored = await restoreDataBackupZip(zip);
 			result = {
 				ok: true,
 				provider,

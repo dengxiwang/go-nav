@@ -1,6 +1,7 @@
 "use client";
 
-import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { strFromU8, strToU8, unzip, zip } from "fflate";
+import { toPublicNavConfig } from "@/lib/site-access-config";
 import type { NavConfig, WebsiteData } from "@/types";
 
 export const isHtmlDeployment =
@@ -24,14 +25,17 @@ function configJson(value: unknown) {
 	return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-export function downloadConfigZip(nav: NavConfig, websiteData: WebsiteData) {
-	const bytes = zipSync(
-		{
-			"nav.json": strToU8(configJson(nav)),
-			"website.json": strToU8(configJson(websiteData)),
-		},
-		{ level: 6 },
-	);
+export async function downloadConfigZip(nav: NavConfig, websiteData: WebsiteData) {
+	const bytes = await new Promise<Uint8Array>((resolve, reject) => {
+		zip(
+			{
+				"nav.json": strToU8(configJson(toPublicNavConfig(nav))),
+				"website.json": strToU8(configJson(websiteData)),
+			},
+			{ level: 6 },
+			(error, result) => error ? reject(error) : resolve(result),
+		);
+	});
 	const arrayBuffer = bytes.buffer.slice(
 		bytes.byteOffset,
 		bytes.byteOffset + bytes.byteLength,
@@ -76,7 +80,20 @@ export async function readConfigZip(file: File): Promise<{
 
 	let files: Record<string, Uint8Array>;
 	try {
-		files = unzipSync(new Uint8Array(await file.arrayBuffer()));
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		let totalSize = 0;
+		files = await new Promise((resolve, reject) => {
+			unzip(bytes, {
+				filter({ name, originalSize }) {
+					if (!/(^|\/)(nav|website)\.json$/.test(name)) return false;
+					totalSize += originalSize;
+					if (originalSize > MAX_CONFIG_SIZE || totalSize > MAX_CONFIG_SIZE * 2) {
+						throw new RangeError("ZIP 中的配置文件过大");
+					}
+					return true;
+				},
+			}, (error, result) => error ? reject(error) : resolve(result));
+		});
 	} catch {
 		throw new Error("无法解压该文件，请选择有效的 ZIP 配置包");
 	}
@@ -98,5 +115,5 @@ export async function readConfigZip(file: File): Promise<{
 	if (!websiteData || !Array.isArray(websiteData.categories)) {
 		throw new Error("website.json 缺少 categories 数组");
 	}
-	return { nav, websiteData };
+	return { nav: toPublicNavConfig(nav), websiteData };
 }

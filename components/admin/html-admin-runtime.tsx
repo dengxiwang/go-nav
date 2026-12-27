@@ -5,6 +5,7 @@ import { AdminShell } from "@/components/admin/admin-shell";
 import { RuntimeLoadingScreen } from "@/components/runtime-loading-screen";
 import { ThemeProvider } from "@/components/theme-provider";
 import { AdminStoreProvider } from "@/lib/store/hydrate";
+import { toPublicNavConfig } from "@/lib/site-access-config";
 import type { NavConfig, ThemeMode, WebsiteData } from "@/types";
 
 interface RuntimeConfig {
@@ -41,7 +42,7 @@ export function HtmlAdminRuntime({ children }: { children: ReactNode }) {
 		Promise.all([navPromise, websitePromise])
 			.then(([nav, websiteData]) => {
 				assertRuntimeConfig(nav, websiteData);
-				setConfig({ nav, websiteData });
+				setConfig({ nav: toPublicNavConfig(nav), websiteData });
 				document.title = `${nav.name || "Go Nav"} 配置后台`;
 			})
 			.catch((reason: unknown) => {
